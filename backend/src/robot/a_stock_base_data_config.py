@@ -33,6 +33,7 @@ A_STOCK_FACTOR_INDEX_POOLS = [
     {"index_code": "399986.SZ", "name": "中证银行"},
     {"index_code": "399998.SZ", "name": "中证煤炭"},
     {"index_code": "000015.SH", "name": "上证红利"},
+    {"index_code": "000922.CSI", "name": "中证红利"},
     {"index_code": "H30269.CSI", "name": "红利低波"},
 ]
 # 没有自己期权的指数统一用这一组代理候选，实际权重在运行时按「本指数成分权重里

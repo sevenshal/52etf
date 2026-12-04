@@ -815,6 +815,7 @@ def _run_a_stock_etf_share_flow_sync(
     """同步核心宽基 ETF 份额；默认最近三个交易日，传开始日期可回补历史。"""
     from .a_stock_base_data_sync import sync_a_stock_etf_share_history
     from ..core.services.a_stock_etf_share_flow_service import ETF_SHARE_FLOW_BASKET
+    from ..core.services.national_team_etf_volume import get_national_team_etf_symbols
 
     end_value = _parse_optional_task_date(end_date, "结束日期") or date.today()
     start_value = _parse_optional_task_date(start_date, "开始日期")
@@ -825,7 +826,10 @@ def _run_a_stock_etf_share_flow_sync(
     if start_value > end_value:
         raise ValueError("开始日期不能晚于结束日期")
     result = sync_a_stock_etf_share_history(
-        [item["symbol"] for item in ETF_SHARE_FLOW_BASKET], start_value, end_value,
+        list(dict.fromkeys([
+            *(item["symbol"] for item in ETF_SHARE_FLOW_BASKET),
+            *get_national_team_etf_symbols(),
+        ])), start_value, end_value,
     )
     return (
         f"宽基ETF份额同步 range={result['start_date']}~{result['end_date']} "
@@ -2160,7 +2164,7 @@ class ScheduledTaskManager:
             "a_stock_etf_share_flow_sync": TaskDefinition(
                 task_key="a_stock_etf_share_flow_sync",
                 name="宽基ETF份额定向同步",
-                description="仅同步核心宽基ETF（含4只沪深300ETF）的基金份额，用于净申赎强度研究和国家队ETF持仓占比；不触发全市场A股基础数据同步，也不计入自算贪恐总分。",
+                description="仅同步核心宽基ETF（含国家队观测的沪深300、科创50、创业板、红利ETF）的基金份额，用于净申赎强度研究和国家队ETF持仓占比；不触发全市场A股基础数据同步，也不计入自算贪恐总分。",
                 default_time="18:38",
                 default_enabled=True,
                 sort_order=75,

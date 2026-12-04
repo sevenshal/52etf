@@ -2,31 +2,35 @@ from datetime import date
 from unittest.mock import patch
 
 
-def test_holding_dashboard_uses_complete_four_etf_basket_and_calculates_percentile():
+def test_holding_dashboard_uses_all_core_baskets_and_calculates_percentile():
     from src.core.services import national_team_etf_holding as service
 
-    history = [
-        {"trade_date": date(2026, 10, 20), "etf_count": 4, "component_count": 300,
-         "etf_market_value_yi": 1_000.0, "hs300_float_market_value_yi": 100_000.0, "holding_ratio_pct": 1.0, "hs300_close": 4_000.0},
-        {"trade_date": date(2026, 10, 21), "etf_count": 4, "component_count": 300,
-         "etf_market_value_yi": 1_200.0, "hs300_float_market_value_yi": 100_000.0, "holding_ratio_pct": 1.2, "hs300_close": 4_100.0},
-    ]
-    funds = [{"ts_code": symbol, "market_value_yi": 300.0, "fd_share": 100.0, "close": 3.0}
-             for symbol, _ in service.HS300_ETFS]
-    with patch.object(service, "_load_history", return_value=history), patch.object(service, "_load_latest_funds", return_value=funds):
+    def history_for(group):
+        history = [
+            {"trade_date": date(2026, 10, 20), "etf_count": len(group[3]), "component_count": group[4],
+             "etf_market_value_yi": 1_000.0, "float_market_value_yi": 100_000.0, "holding_ratio_pct": 1.0},
+            {"trade_date": date(2026, 10, 21), "etf_count": len(group[3]), "component_count": group[4],
+             "etf_market_value_yi": 1_200.0, "float_market_value_yi": 100_000.0, "holding_ratio_pct": 1.2},
+        ]
+        service._rolling_percentile(history, "holding_ratio_pct")
+        return history
+
+    with patch.object(service, "_load_group_history", side_effect=history_for), patch.object(service, "_load_latest_funds", return_value=[]):
         payload = service.fetch_national_team_etf_holding(days=20)
 
-    assert [item[0] for item in service.HS300_ETFS] == ["510300.SH", "510310.SH", "510330.SH", "159919.SZ"]
-    assert payload["latest"]["holding_ratio_pct_percentile_5y"] == 100.0
-    assert payload["latest"]["hs300_close"] == 4_100.0
-    assert payload["latest"]["funds"] == funds
+    assert [group[0] for group in service.HOLDING_GROUPS] == ["hs300", "kc50", "gem", "dividend"]
+    assert service.HOLDING_GROUPS[-1][2] == ("000015.SH", "000922.CSI")
+    assert payload["groups"][0]["latest"]["holding_ratio_pct"] == 1.2
+    assert payload["groups"][0]["latest"]["holding_ratio_pct_percentile_5y"] == 100.0
+    assert [group["name"] for group in payload["groups"]] == ["沪深300", "科创50", "创业板", "红利"]
+    assert [group["display_index_code"] for group in payload["groups"]] == ["000300.SH", "000688.SH", "399006.SZ", "000015.SH"]
     assert payload["methodology"]["name"] == "国家队ETF持仓占比"
 
 
 def test_holding_dashboard_requires_data():
     from src.core.services import national_team_etf_holding as service
 
-    with patch.object(service, "_load_history", return_value=[]):
+    with patch.object(service, "_load_group_history", return_value=[]):
         try:
             service.fetch_national_team_etf_holding()
         except service.NationalTeamHoldingDataError:
