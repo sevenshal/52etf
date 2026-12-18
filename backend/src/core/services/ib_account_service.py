@@ -7,15 +7,11 @@ from typing import Dict
 
 logger = logging.getLogger(__name__)
 
-# 注意：不要使用 :latest 标签（浮动标签）。2026-08-07 :latest 从 10.47.1b 被更新到
-# 10.49.1e 后，所有下单开始被 IBKR 以 Error 321（Read-Only mode）拒绝：新版 gateway
-# 会弹「API client needs write access action confirmation」安全弹窗，而随镜像打包的
-# IBC 无法自动点击确认，导致 API 客户端一直处于 Read-Only 模式。
-# 固定在已验证可正常交易的 10.47.1b（IB Gateway 10.47 + IBC 3.23.0）。
-# 升级前先在测试环境确认不再出现 write access 弹窗。
+# 注意：不要使用 :latest 标签（浮动标签）。固定使用已验证可完成二次验证、登录和
+# 可写 API 初始化的版本，避免 Gateway/IBC 登录窗口变化导致容器反复重启。
 IB_GATEWAY_IMAGE = os.getenv(
     "IB_GATEWAY_IMAGE",
-    "ghcr.io/gnzsnz/ib-gateway:10.47.1b",
+    "ghcr.io/gnzsnz/ib-gateway:10.50.1k",
 )
 
 class IBAccountService:
