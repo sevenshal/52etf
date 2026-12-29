@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0f172a" />
+  <title>52ETF · 手机同花顺交易桥</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 12px 12px 40px;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", Arial, sans-serif;
+      background: #f1f5f9; color: #0f172a; font-size: 14px; line-height: 1.5;
+    }
+    header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+    header h1 { font-size: 19px; margin: 0; font-weight: 700; }
+    .sub { color: #64748b; font-size: 12px; }
+    .card { background: #fff; border-radius: 12px; padding: 13px; margin-bottom: 12px; box-shadow: 0 1px 3px rgba(15,23,42,.07); }
+    .card h2 { font-size: 15px; margin: 0 0 10px; display: flex; align-items: center; justify-content: space-between; }
+    .banner { border-radius: 10px; padding: 12px; margin-bottom: 12px; font-weight: 700; font-size: 15px; }
+    .banner.dry { background: #ecfdf5; color: #065f46; border: 1.5px solid #10b981; }
+    .banner.real { background: #dc2626; color: #fff; border: 1.5px solid #991b1b; animation: pulse 2s infinite; }
+    .banner.warn { background: #fffbeb; color: #92400e; border: 1.5px solid #f59e0b; }
+    @keyframes pulse { 0%,100% { box-shadow: 0 0 0 0 rgba(220,38,38,.35); } 50% { box-shadow: 0 0 0 6px rgba(220,38,38,0); } }
+    label { display: block; font-size: 12px; color: #475569; margin-bottom: 3px; margin-top: 8px; }
+    input[type="text"], input[type="number"], select {
+      width: 100%; padding: 9px 10px; border: 1px solid #cbd5e1; border-radius: 8px;
+      font-size: 15px; background: #fff; color: #0f172a; outline: none;
+    }
+    input:focus, select:focus { border-color: #2563eb; }
+    .row { display: flex; gap: 8px; }
+    .row > div { flex: 1; min-width: 0; }
+    button {
+      border: none; border-radius: 8px; padding: 10px 12px; font-size: 14px; font-weight: 600;
+      cursor: pointer; background: #e2e8f0; color: #0f172a; margin-top: 8px;
+    }
+    button:active { opacity: .8; }
+    button.primary { background: #2563eb; color: #fff; }
+    button.success { background: #059669; color: #fff; }
+    button.danger { background: #dc2626; color: #fff; }
+    button.outline-danger { background: #fff; color: #dc2626; border: 1.5px solid #dc2626; }
+    button.block { width: 100%; }
+    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .btn-row button { flex: 1; min-width: 120px; }
+    .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+    .pill.gray { background: #e2e8f0; color: #475569; }
+    .pill.green { background: #dcfce7; color: #166534; }
+    .pill.amber { background: #fef3c7; color: #92400e; }
+    .pill.red { background: #fee2e2; color: #991b1b; }
+    .pill.blue { background: #dbeafe; color: #1e40af; }
+    .switch-row { display: flex; align-items: center; justify-content: space-between; padding: 6px 0; }
+    .switch-row .lbl { font-size: 15px; font-weight: 700; }
+    .switch-row .desc { font-size: 12px; color: #64748b; font-weight: 400; }
+    .kv { font-size: 12px; color: #475569; word-break: break-all; }
+    .kv b { color: #0f172a; }
+    #logBox {
+      height: 300px; overflow-y: auto; background: #0f172a; color: #e2e8f0;
+      border-radius: 8px; padding: 8px; font-family: Menlo, Consolas, monospace; font-size: 11px; line-height: 1.45;
+      white-space: pre-wrap; word-break: break-all;
+    }
+    .log-line { margin-bottom: 2px; }
+    .log-line .t { color: #64748b; }
+    .log-line.ok { color: #4ade80; }
+    .log-line.warn { color: #fbbf24; }
+    .log-line.err { color: #f87171; }
+    #manualResult { margin-top: 8px; font-size: 12px; background: #f8fafc; border-radius: 8px; padding: 8px; white-space: pre-wrap; word-break: break-all; max-height: 180px; overflow: auto; }
+    .order-item { border-bottom: 1px solid #e2e8f0; padding: 8px 0; font-size: 12px; }
+    .order-item:last-child { border-bottom: none; }
+    .order-item .head { display: flex; justify-content: space-between; font-weight: 700; font-size: 13px; }
+    details summary { cursor: pointer; font-weight: 600; padding: 4px 0; }
+    .hint { font-size: 12px; color: #64748b; margin-top: 6px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>52ETF · 手机同花顺交易桥</h1>
+      <div class="sub">AutoUI js_bridge · A股限价买卖（LIMIT BUY / SELL）</div>
+    </div>
+    <span id="bridgePill" class="pill gray">检测桥中…</span>
+  </header>
+
+  <div id="bridgeMissingBanner" class="banner warn" style="display:none">
+    未检测到 AutoUI js_bridge。若你在普通浏览器中预览本页属正常现象；只有从 AutoUI Bridge App 内打开才能驱动手机同花顺。
+  </div>
+
+  <div id="modeBanner" class="banner dry">演练模式加载中…</div>
+
+  <div class="card">
+    <h2>运行模式与安全开关</h2>
+    <div class="switch-row">
+      <div>
+        <div class="lbl">演练模式 (dryRun)</div>
+        <div class="desc">开启：走完选股/填价/填量/复核，但不点击「买 入 / 卖 出」</div>
+      </div>
+      <input type="checkbox" id="dryRunToggle" style="width:28px;height:28px;flex:none" />
+    </div>
+    <div class="switch-row">
+      <div>
+        <div class="lbl">自动同步委托与成交回报</div>
+        <div class="desc">空闲时约每25秒读取同花顺「委托」列表，推送状态/成交给后端</div>
+      </div>
+      <input type="checkbox" id="autoReconcileToggle" checked style="width:26px;height:26px;flex:none" />
+    </div>
+    <div class="btn-row">
+      <button class="outline-danger" id="btnStop">■ 停止当前流程</button>
+      <button id="btnResetAbort">复位停止标志</button>
+    </div>
+    <div class="hint">密码弹窗 / 券商人工安全校验绝不会自动填写，需人工处理。提交按钮与确认按钮绝不自动重试，防重复报单。</div>
+  </div>
+
+  <div class="card">
+    <h2>
+      后端外部交易连接
+      <span id="wsPill" class="pill gray">未连接</span>
+    </h2>
+    <label>WebSocket 服务地址（默认 wss://52etf.vip，同域名直连后端）</label>
+    <input type="text" id="wsHost" value="wss://52etf.vip" autocapitalize="off" autocorrect="off" />
+    <div class="row">
+      <div>
+        <label>account_id（通道标识）</label>
+        <input type="text" id="accountId" value="ptrade-bridge" autocapitalize="off" autocorrect="off" />
+      </div>
+      <div>
+        <label>identifier（券商账号标识）</label>
+        <input type="text" id="identifier" value="GS66301027527" autocapitalize="off" autocorrect="off" />
+      </div>
+    </div>
+    <div class="btn-row">
+      <button class="primary" id="btnConnect">连接 / 重连后端</button>
+      <button id="btnDisconnect">断开连接</button>
+    </div>
+    <div class="switch-row" style="margin-top:4px">
+      <div class="desc">打开页面时自动连接并常驻重连</div>
+      <input type="checkbox" id="autoConnectToggle" checked style="width:22px;height:22px;flex:none" />
+    </div>
+    <div class="kv" id="wsDetail">尚未连接</div>
+  </div>
+
+  <div class="card">
+    <h2>手动测试下单（限价单）</h2>
+    <div class="row">
+      <div>
+        <label>证券代码</label>
+        <input type="text" id="mCode" placeholder="如 510300 / 600000" value="510300" />
+      </div>
+      <div>
+        <label>方向</label>
+        <select id="mSide">
+          <option value="BUY">买入 BUY</option>
+          <option value="SELL">卖出 SELL</option>
+        </select>
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label>数量（股/份）</label>
+        <input type="number" id="mQty" value="100" min="1" step="100" />
+      </div>
+      <div>
+        <label>限价价格（留空按下方档位/默认价）</label>
+        <input type="text" id="mPrice" placeholder="可选，如 1.250" />
+      </div>
+    </div>
+    <label>价格档位 price_level（-1=盘口买一/卖一，0=对手价1，1~5=对应档；仅在未填限价时生效）</label>
+    <input type="number" id="mLevel" value="-1" min="-1" max="5" />
+    <button class="success block" id="btnManualOrder">执行手动测试下单</button>
+    <div id="manualResult">尚无手动下单结果</div>
+  </div>
+
+  <div class="card">
+    <h2>
+      本地跟踪的委托
+      <span class="pill blue" id="trackedCount">0</span>
+    </h2>
+    <div class="btn-row">
+      <button class="primary" id="btnSyncOrders">立即读取同花顺「委托」同步</button>
+      <button id="btnClearTracked">清空本地记录</button>
+    </div>
+    <div id="trackedList" style="margin-top:8px">暂无本地跟踪委托</div>
+  </div>
+
+  <div class="card">
+    <h2>
+      实时运行日志
+      <span>
+        <button style="margin:0;padding:4px 8px;font-size:12px" id="btnCopyLogs">复制</button>
+        <button style="margin:0;padding:4px 8px;font-size:12px" id="btnClearLogs">清空</button>
+      </span>
+    </h2>
+    <div id="logBox"></div>
+  </div>
+
+  <div class="card">
+    <details>
+      <summary>调试工具（页面探测 / 节点快照）</summary>
+      <div class="btn-row">
+        <button id="btnBridgeStatus">读取 ui_auto_status</button>
+        <button id="btnProbeForm">探测同花顺下单控件</button>
+        <button id="btnLaunchThs">拉起同花顺 App</button>
+      </div>
+      <pre id="debugOut" style="font-size:11px;background:#f8fafc;padding:8px;border-radius:8px;white-space:pre-wrap;word-break:break-all;max-height:240px;overflow:auto">（调试输出）</pre>
+    </details>
+  </div>
+
+  <script src="/ths/ptrade_client/js/crypto.js"></script>
+  <script src="/ths/ptrade_client/js/selectors.js"></script>
+  <script src="/ths/ptrade_client/js/bridge.js"></script>
+  <script src="/ths/ptrade_client/js/ths_flow.js"></script>
+  <script src="/ths/ptrade_client/js/ws_client.js"></script>
+  <script src="/ths/ptrade_client/js/app.js"></script>
+</body>
+</html>

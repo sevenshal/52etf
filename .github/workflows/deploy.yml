@@ -41,6 +41,7 @@ jobs:
               - 'backend/**'
             frontend:
               - 'frontend/**'
+              - 'auto_ui_ths/**'
       - name: Decide deploy targets
         id: decide
         run: |
@@ -263,6 +264,8 @@ jobs:
           test -d build
           rm -f frontend.tgz
           tar czf frontend.tgz -C build .
+          # AutoUI THS bridge static client -> deployed under /ths/ptrade_client/
+          tar czf ../auto_ui_ths.tgz -C ../auto_ui_ths index.html js
 
       - name: Prepare SSH key
         shell: bash
@@ -292,17 +295,38 @@ jobs:
             "${ECS_USER}@${ECS_HOST}" 'echo SSH_OK'
 
       - name: Upload bundle and replace remote web root
+        working-directory: ${{ github.workspace }}
         run: |
-          scp -i ~/.ssh/deploy_key -P "$ECS_PORT" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes \
-            frontend.tgz "${ECS_USER}@${ECS_HOST}:/home/quantd/frontend.tgz"
+          set -euo pipefail
+          SSH_OPTS=(-i ~/.ssh/deploy_key -p "$ECS_PORT" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o ConnectTimeout=10)
+          SCP_OPTS=(-i ~/.ssh/deploy_key -P "$ECS_PORT" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o ConnectTimeout=10)
 
-          ssh -i ~/.ssh/deploy_key -p "$ECS_PORT" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes "${ECS_USER}@${ECS_HOST}" "set -e
-          mkdir -p ${ECS_REMOTE_DIR}
-          rm -rf ${ECS_REMOTE_DIR}/*
-          tar xzf /home/quantd/frontend.tgz -C ${ECS_REMOTE_DIR}
-          find ${ECS_REMOTE_DIR} -type d -exec chmod 755 {} +
-          find ${ECS_REMOTE_DIR} -type f -exec chmod 644 {} +
-          "
+          for attempt in 1 2 3; do
+            if scp "${SCP_OPTS[@]}" frontend/frontend.tgz auto_ui_ths.tgz "${ECS_USER}@${ECS_HOST}:/home/quantd/"; then
+              break
+            fi
+            [ "$attempt" -lt 3 ] || exit 1
+            sleep 5
+          done
+
+          # frontend deploy wipes www/*, so extract auto_ui_ths AFTER frontend untar on every run.
+          for attempt in 1 2 3; do
+            if ssh "${SSH_OPTS[@]}" "${ECS_USER}@${ECS_HOST}" "set -e
+            mkdir -p ${ECS_REMOTE_DIR}
+            rm -rf ${ECS_REMOTE_DIR}/*
+            tar xzf /home/quantd/frontend.tgz -C ${ECS_REMOTE_DIR}
+            mkdir -p ${ECS_REMOTE_DIR}/ths/ptrade_client
+            tar xzf /home/quantd/auto_ui_ths.tgz -C ${ECS_REMOTE_DIR}/ths/ptrade_client
+            rm -f /home/quantd/frontend.tgz /home/quantd/auto_ui_ths.tgz
+            find ${ECS_REMOTE_DIR} -type d -exec chmod 755 {} +
+            find ${ECS_REMOTE_DIR} -type f -exec chmod 644 {} +
+            test -f ${ECS_REMOTE_DIR}/ths/ptrade_client/index.html
+            "; then
+              exit 0
+            fi
+            [ "$attempt" -lt 3 ] || exit 1
+            sleep 5
+          done
 
       - name: Cleanup SSH key
         if: always()
