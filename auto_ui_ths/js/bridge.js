@@ -57,8 +57,12 @@
   function wait(ms, ignoreAbort) {
     var delay = Math.max(0, Math.min(60000, Number(ms) || 0));
     if (!isBridgeReady()) {
-      // Fallback in plain browser preview: resolve immediately (or short Promise) without throwing.
-      return Promise.resolve({ ok: true, waitedMs: delay });
+      // Fallback in plain browser preview (or before auto_bridge.js shim is injected):
+      // must be a macrotask (setTimeout), NEVER an immediately-resolved microtask,
+      // otherwise callers awaiting wait() in a loop starve the renderer main thread.
+      return new Promise(function (resolve) {
+        setTimeout(function () { resolve({ ok: true, waitedMs: delay }); }, Math.min(Math.max(delay, 50), 1000));
+      });
     }
     return root.ui_auto_wait(delay).then(function () {
       if (!ignoreAbort) checkAbort();

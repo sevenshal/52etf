@@ -326,30 +326,47 @@
   renderModeBanner();
   renderTracked();
   refreshBridgePill();
-  bridge.log('页面已加载：AutoUI THS 交易桥 (crypto + WS + flow 就绪)');
+  bridge.log('页面脚本已执行：等待 auto_bridge.js shim 注入（onUiAutoReady）...');
 
-  function tickLoop() {
-    bridge.wait(5000, true).then(function () {
-      refreshBridgePill();
-      renderWsState(wsClient.getState());
-      tickLoop();
-    }).catch(function () {});
+  var started = false;
+  function startRuntime() {
+    if (started) return;
+    if (!bridge.isBridgeReady()) return;
+    started = true;
+    bridge.log('js_bridge shim 已就绪，启动状态刷新循环与后端自动连接', 'ok');
+    refreshBridgePill();
+
+    function tickLoop() {
+      bridge.wait(5000, true).then(function () {
+        refreshBridgePill();
+        renderWsState(wsClient.getState());
+        tickLoop();
+      }).catch(function () {});
+    }
+    tickLoop();
+
+    if (initialAutoConnect) {
+      bridge.wait(800).then(function () {
+        var c = persistConnInputs();
+        bridge.log('自动连接后端 WebSocket…', 'ok');
+        wsClient.connect(c);
+      });
+    }
   }
-  tickLoop();
 
   // Also expose hooks for external debugging via CDP or auto_bridge.
-  window.__thsApp = { flow: flow, wsClient: wsClient, bridge: bridge, isDryRun: function () { return currentDryRun; } };
-
-  if (initialAutoConnect) {
-    bridge.wait(800).then(function () {
-      var c = persistConnInputs();
-      bridge.log('页面加载完成，自动连接后端 WebSocket…', 'ok');
-      wsClient.connect(c);
-    });
-  }
+  window.__thsApp = { flow: flow, wsClient: wsClient, bridge: bridge, isDryRun: function () { return currentDryRun; }, startRuntime: startRuntime };
 
   window.onUiAutoReady = function () {
     bridge.log('收到 onUiAutoReady 回调，js_bridge 已注入', 'ok');
     refreshBridgePill();
+    startRuntime();
   };
+
+  // Fallback poll in case onUiAutoReady already fired before app.js ran or shim was injected later.
+  var tries = 0;
+  (function checkReadyLater() {
+    tries++;
+    if (!started && tries < 25) window.setTimeout(function () { startRuntime(); checkReadyLater(); }, 200);
+  })();
 })();
