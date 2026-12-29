@@ -28,6 +28,9 @@
 
 1. 在 AutoUI Bridge App 中把加载 URL 设为 `https://52etf.vip/ths/ptrade_client`。
 2. 确保手机已开启 AutoUI 无障碍服务、前台桥接服务，并且同花顺已登录交易账户（资金密码 / 券商安全验证弹窗需人工处理，脚本绝不代填密码）。
+   - **华为/EMUI 注意**：用 `adb shell am force-stop com.autoui.bridge` 强停 App 可能导致系统清空 `enabled_accessibility_services`（无障碍服务断绑）。修改 URL 尽量通过 AutoUI 界面保存/重载；若无障碍被关，可在系统「无障碍设置」中重新开启，或用 ADB 重新写入：
+     `adb shell settings put secure enabled_accessibility_services com.autoui.bridge/com.autoui.bridge.AutoUiAccessibilityService && adb shell settings put secure accessibility_enabled 1`
+   - 页面启动后会先等待 AutoUI 在 `onPageFinished` 注入 `auto_bridge.js`（`onUiAutoReady` 回调）再启动定时循环与 WS 自动连接；在此之前 `window.ui_auto_wait` 尚未挂载，不能调用立即返回的 Promise 空转。
 3. 页面顶部「演练模式 (dryRun)」开关：
    - **默认开启（`dryRun=true`）**：完整执行代码选股、读可卖数量、五档/限价定价、填价格与数量、提交前复核，但**不点击**最终「买 入 / 卖 出」按钮，后端订单记录为 `DRY_RUN`。
    - 关闭（`dryRun=false`）后才会真实点击提交与「确认买入/确认卖出」。
