@@ -12,7 +12,6 @@ from ..external_trading_database import (
     ExternalTradingLedgerPosition,
     ExternalTradingSubAccount,
 )
-from .external_trading import ExternalTradingConnectionError, external_trading_hub
 from .external_trading_ledger import normalize_symbol, safe_float, safe_int
 from .longport import LongPortService
 from .tushare import TushareService
@@ -83,7 +82,7 @@ def _quote_is_today(
 ) -> bool:
     """filter_stale_quotes=True 时，对 A 股标的用行情时间戳判断'今日已开盘'。
 
-    longport/hub 在停盘或未开盘（如跨境 ETF 延迟到 10:30）时可能返回上一交易日
+    longport 等行情源在停盘或未开盘（如跨境 ETF 延迟到 10:30）时可能返回上一交易日
     价格（带昨日 timestamp/trade_time），必须丢弃，否则会把昨收当实时价下单。
     带时间戳但解析不出、或没有时间字段的报价保持原样（信任源本身）。
     美股/港股等非 A 股标的不过滤（交易时段在境外，不能用 A 股日历判断）。
@@ -143,23 +142,6 @@ def _normalize_quote_map(
             "raw": item,
         }
     return result
-
-
-async def _fetch_hub_quotes(
-    external_trading_account_id: int,
-    symbols: List[str],
-    timeout: float,
-    *,
-    filter_stale_quotes: bool = False,
-) -> Dict[str, Dict[str, Any]]:
-    if not symbols:
-        return {}
-    response = await external_trading_hub.get_quotes(external_trading_account_id, symbols, timeout=timeout)
-    return _normalize_quote_map(
-        response.get("quotes") or [],
-        "hub",
-        filter_stale_quotes=filter_stale_quotes,
-    )
 
 
 async def _fetch_longport_quotes(
@@ -270,17 +252,20 @@ async def get_realtime_price_details(
     filter_stale_quotes: bool = False,
     today: Optional[Any] = None,
 ) -> Dict[str, Dict[str, Any]]:
-    """获取实时行情，多源合并（tushare → longport → hub）。
+    """获取实时行情，多源合并（tushare → longport）。
+
+    已移除向外部交易客户端（原 ptrade_client / 手机桥）发起 get_quotes 的兜底：
+    交易客户端只负责下单/撤单/委托同步，不承担行情供给。
 
     filter_stale_quotes=True 时只接受当日数据（A 股标的），停盘/未开盘标的自然无价，
     用于外部交易执行器的'未开盘/停牌自动跳过'。默认 False 不过滤，
-    兼容估值、策略行情等依赖昨收价的场景。
+    兼容估值、策略行情等依赖昨收价的场景。timeout 参数保留仅为兼容既有调用签名。
     """
     normalized_symbols = _normalize_symbols(symbols)
     result: Dict[str, Dict[str, Any]] = {}
 
     # 各源先取价（不过滤 trade_time）：有价的标的不会触发下一个源的兜底查询，
-    # 避免休市/未开盘时 tushare 返回昨日数据被过滤后又去 longport/hub 各查一遍。
+    # 避免休市/未开盘时 tushare 返回昨日数据被过滤后又去 longport 查一遍。
     # 全部取完后在函数末尾统一按 trade_time 过滤。
     for symbol, item in _normalize_quote_map(
         prefetched_prices,
@@ -289,10 +274,7 @@ async def get_realtime_price_details(
         if symbol in normalized_symbols:
             result[symbol] = item
 
-    missing = [symbol for symbol in normalized_symbols if symbol not in result]
-
     tushare_error = None
-    hub_error = None
     longport_error = None
 
     async def fetch_tushare_for_missing():
@@ -305,24 +287,6 @@ async def get_realtime_price_details(
         except Exception as exc:
             tushare_error = exc
             logger.warning("Tushare realtime quote failed for valuation: %s", exc)
-
-    async def fetch_hub_for_missing():
-        nonlocal hub_error
-        current_missing = [symbol for symbol in normalized_symbols if symbol not in result]
-        if not current_missing:
-            return
-        try:
-            result.update(await _fetch_hub_quotes(
-                external_trading_account_id,
-                current_missing,
-                timeout,
-            ))
-        except ExternalTradingConnectionError as exc:
-            hub_error = exc
-            logger.warning("External trading hub quote failed for valuation: %s", exc)
-        except Exception as exc:
-            hub_error = exc
-            logger.warning("External trading hub quote failed for valuation: %s", exc)
 
     async def fetch_longport_for_missing():
         nonlocal longport_error
@@ -337,7 +301,6 @@ async def get_realtime_price_details(
 
     await fetch_tushare_for_missing()
     await fetch_longport_for_missing()
-    await fetch_hub_for_missing()
 
     if filter_stale_quotes:
         # 统一按'今日已开盘'过滤：休市/未开盘标的（如跨境 ETF 延迟到 10:30）的
@@ -350,13 +313,17 @@ async def get_realtime_price_details(
 
     missing = [symbol for symbol in normalized_symbols if symbol not in result]
     if missing and raise_on_missing:
+        # tushare / longport 内部会吞掉部分异常（如限流退避、token 过期）并返回空结果，
+        # 这里把空结果的可能原因显式写进报错，避免只剩最后一个兜底的报错信息。
         errors = []
         if tushare_error:
             errors.append(f"tushare: {tushare_error}")
+        else:
+            errors.append("tushare: 未返回这些标的报价(可能处于限流退避、本地配额保护或接口未收录)")
         if longport_error:
             errors.append(f"longport: {longport_error}")
-        if hub_error:
-            errors.append(f"hub: {hub_error}")
+        else:
+            errors.append("longport: 未返回这些标的报价(可能token失效、无该市场行情权限或标的不覆盖)")
         suffix = f" ({'; '.join(errors)})" if errors else ""
         raise ExternalTradingValuationError(f"无法获取以下标的最新价: {', '.join(missing)}{suffix}")
     return result

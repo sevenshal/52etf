@@ -87,17 +87,30 @@ TUSHARE_MAJOR_NEWS_MAX_REQUESTS_PER_HOUR = max(
 )
 TUSHARE_RT_K_MAX_REQUESTS_PER_MINUTE = max(
     0,
-    # Tushare token 的实时行情额度与外部程序共用。本进程为个股/全市场 rt_k
-    # 留出 15 次，ETF 有独立的 5 次预算，避免任一通道挤占另一通道。
+    # Tushare token 的实时行情额度（官方 50 次/分钟）与外部程序共用。本进程本地预算
+    # 只是兜底；常规查询优先走全市场快照/批量合并，实际请求远低于该值。
     int(os.getenv("TUSHARE_RT_K_MAX_REQUESTS_PER_MINUTE", "15")),
 )
 TUSHARE_RT_ETF_K_MAX_REQUESTS_PER_MINUTE = max(
     0,
-    int(os.getenv("TUSHARE_RT_ETF_K_MAX_REQUESTS_PER_MINUTE", "5")),
+    # 官方 rt_etf_k 限制 50 次/分钟。改为全市场通配快照（30s TTL）后，每分钟正常只需
+    # 数次调用即可覆盖全市场 ETF；本地预算放宽到 40 次/分钟并预留 10 次给外部程序。
+    # 原默认 5 次/分钟（沪深各 1 次计 2 次）会导致持锁线程 sleep 数十秒排队。
+    int(os.getenv("TUSHARE_RT_ETF_K_MAX_REQUESTS_PER_MINUTE", "40")),
 )
 TUSHARE_RT_K_CACHE_TTL_SECONDS = max(
     1.0,
     float(os.getenv("TUSHARE_RT_K_CACHE_TTL_SECONDS", "30")),
+)
+TUSHARE_RT_NEGATIVE_CACHE_TTL_SECONDS = max(
+    0.5,
+    # 批次里未返回的代码只做短负缓存，避免一次漏返回/截断让有效标的连续 30 秒无价。
+    float(os.getenv("TUSHARE_RT_NEGATIVE_CACHE_TTL_SECONDS", "3")),
+)
+TUSHARE_RT_K_BATCH_SIZE = max(
+    1,
+    # 显式 ts_code 列表单次请求的最大代码数，超出分批请求后合并去重。
+    int(os.getenv("TUSHARE_RT_K_BATCH_SIZE", "200")),
 )
 TUSHARE_RT_K_BACKOFF_SECONDS = max(
     1.0,
@@ -257,10 +270,13 @@ class TushareService(QuoteProvider):
         self._rt_k_fetch_lock = threading.Lock()
         self._rt_etf_k_fetch_lock = threading.Lock()
         self._rt_k_market_cache = (0.0, None)
+        self._rt_etf_sh_market_cache = (0.0, None)
+        self._rt_etf_sz_market_cache = (0.0, None)
         self._rt_k_symbol_cache: Dict[str, tuple[float, Dict]] = {}
         self._rt_etf_symbol_cache: Dict[str, tuple[float, Optional[Dict]]] = {}
         self._rt_k_backoff_until = 0.0
         self._rt_etf_k_backoff_until = 0.0
+        self._rt_quota_log_at: Dict[str, float] = {}
 
     @classmethod
     def get_instance(cls, token: Optional[str] = None):
@@ -1119,12 +1135,89 @@ class TushareService(QuoteProvider):
         with self._realtime_cache_lock:
             for code in normalized:
                 entry = cache.get(code)
-                if not entry or now - entry[0] >= TUSHARE_RT_K_CACHE_TTL_SECONDS:
+                if not entry:
+                    missing.append(code)
+                    continue
+                entry_ttl = (
+                    TUSHARE_RT_K_CACHE_TTL_SECONDS
+                    if entry[1] is not None
+                    else TUSHARE_RT_NEGATIVE_CACHE_TTL_SECONDS
+                )
+                if now - entry[0] >= entry_ttl:
                     missing.append(code)
                     continue
                 if entry[1] is not None:
                     rows.append(entry[1])
         return (pd.DataFrame(rows) if rows else pd.DataFrame()), missing
+
+    def _try_realtime_rate_limit(self, rate_limiter, label: str) -> bool:
+        """非阻塞获取本地实时行情配额，避免在持锁线程里 sleep 数十秒拖垮线程池。"""
+        acquired, retry_after = rate_limiter.try_acquire()
+        if acquired:
+            return True
+        now = time.monotonic()
+        log_at_map = getattr(self, "_rt_quota_log_at", None)
+        if log_at_map is None:
+            log_at_map = {}
+            self._rt_quota_log_at = log_at_map
+        if now - log_at_map.get(label, 0.0) >= 30.0:
+            log_at_map[label] = now
+            self.logger.warning(
+                "Tushare %s local rate budget exhausted (retry after %.1fs); serving cached rows only",
+                label,
+                retry_after,
+            )
+        return False
+
+    def _get_cached_etf_market_side(self, side: str, *, allow_stale: bool = False) -> Optional[pd.DataFrame]:
+        attr = "_rt_etf_sh_market_cache" if side == "SH" else "_rt_etf_sz_market_cache"
+        cached_at, cached = getattr(self, attr, (0.0, None)) or (0.0, None)
+        if cached is None or not isinstance(cached, pd.DataFrame) or cached.empty:
+            return None
+        if not allow_stale and time.monotonic() - cached_at >= TUSHARE_RT_K_CACHE_TTL_SECONDS:
+            return None
+        return cached.copy()
+
+    def _store_etf_market_side(self, side: str, frame: pd.DataFrame) -> None:
+        if frame is None or frame.empty:
+            return
+        now = time.monotonic()
+        attr = "_rt_etf_sh_market_cache" if side == "SH" else "_rt_etf_sz_market_cache"
+        with self._realtime_cache_lock:
+            setattr(self, attr, (now, frame.copy()))
+            for _, row in frame.iterrows():
+                code = str(row.get("ts_code") or "").strip().upper()
+                if code:
+                    self._rt_etf_symbol_cache[code] = (now, row.to_dict())
+
+    def _fetch_etf_market_side_snapshot(self, side: str, fields: str) -> tuple[Optional[pd.DataFrame], bool]:
+        """返回 (side_df, is_authoritative_fresh)。优先 30s 通配快照缓存，避免逐代码高频请求。"""
+        fresh = self._get_cached_etf_market_side(side)
+        if fresh is not None:
+            return fresh, True
+        if self._realtime_backoff_active(etf=True):
+            return self._get_cached_etf_market_side(side, allow_stale=True), False
+        if not self._try_realtime_rate_limit(
+            self._rt_etf_k_rate_limiter, f"rt_etf_k_{side.lower()}_snapshot"
+        ):
+            return self._get_cached_etf_market_side(side, allow_stale=True), False
+        try:
+            if side == "SH":
+                frame = self.pro.rt_etf_k(ts_code="5*.SH", topic="HQ_FND_TICK", fields=fields)
+            else:
+                frame = self.pro.rt_etf_k(ts_code="15*.SZ", fields=fields)
+        except Exception as exc:
+            if self._is_realtime_rate_limit_error(exc):
+                self._mark_realtime_rate_limited(exc, etf=True)
+            else:
+                self.logger.warning("Tushare rt_etf_k %s snapshot failed: %s", side, exc)
+            return self._get_cached_etf_market_side(side, allow_stale=True), False
+        prepared = self._prepare_realtime_frame(frame)
+        if prepared.empty:
+            # 空响应不写全市场缓存，交由调用方按代码分批兜底。
+            return self._get_cached_etf_market_side(side, allow_stale=True), False
+        self._store_etf_market_side(side, prepared)
+        return prepared, True
 
     def _cache_realtime_symbols(
         self,
@@ -1144,6 +1237,58 @@ class TushareService(QuoteProvider):
             for code in requested:
                 cache[code] = (now, rows.get(code))
 
+    def _fetch_explicit_realtime_batches(
+        self,
+        codes: List[str],
+        *,
+        etf: bool,
+        fields: str,
+    ) -> pd.DataFrame:
+        """显式代码分批合并请求；非阻塞限速，失败/配额用尽时保留已成功批次的成果。"""
+        ordered_codes = list(dict.fromkeys(codes))
+        batches = [
+            ordered_codes[i:i + TUSHARE_RT_K_BATCH_SIZE]
+            for i in range(0, len(ordered_codes), TUSHARE_RT_K_BATCH_SIZE)
+        ]
+        frames = []
+        attempted_codes: List[str] = []
+        for batch in batches:
+            if self._realtime_backoff_active(etf=etf):
+                break
+            label = "rt_etf_k" if etf else "rt_k"
+            if not self._try_realtime_rate_limit(
+                self._rt_etf_k_rate_limiter if etf else self._rt_k_rate_limiter,
+                label,
+            ):
+                break
+            try:
+                if etf:
+                    kwargs = {"ts_code": ",".join(batch), "fields": fields}
+                    if all(code.endswith(".SH") for code in batch):
+                        kwargs["topic"] = "HQ_FND_TICK"
+                    frame = self.pro.rt_etf_k(**kwargs)
+                else:
+                    frame = self.pro.rt_k(ts_code=",".join(batch), fields=fields)
+            except Exception as exc:
+                if self._is_realtime_rate_limit_error(exc):
+                    self._mark_realtime_rate_limited(exc, etf=etf)
+                else:
+                    self.logger.warning("Tushare %s failed for %s: %s", label, batch, exc)
+                break
+            attempted_codes.extend(batch)
+            if isinstance(frame, pd.DataFrame) and not frame.empty:
+                frames.append(frame)
+        fetched = (
+            self._prepare_realtime_frame(
+                pd.concat(frames, ignore_index=True).drop_duplicates(subset=["ts_code"])
+            )
+            if frames else pd.DataFrame()
+        )
+        # 只对本批已实际发起并成功的请求代码做缓存；未返回的代码仅短负缓存，
+        # 未发起请求的后续批次完全不写缓存。
+        self._cache_realtime_symbols(attempted_codes, fetched, etf=etf)
+        return fetched
+
     def get_a_stock_realtime_rt_k_frame(self, ts_codes) -> pd.DataFrame:
         """A股实时日线（rt_k），用于非 ETF 股票。
 
@@ -1154,7 +1299,9 @@ class TushareService(QuoteProvider):
             codes = [item for item in ts_codes.split(",") if item.strip()]
         else:
             codes = [item for item in (ts_codes or []) if item]
-        normalized = [self.normalize_symbol(str(code).strip()) for code in codes]
+        normalized = list(dict.fromkeys(
+            self.normalize_symbol(str(code).strip()) for code in codes
+        ))
         normalized = [
             code for code in normalized
             # rt_k 覆盖沪深京三个交易所；北交所代码同样可查，不要在这里丢掉
@@ -1169,21 +1316,14 @@ class TushareService(QuoteProvider):
             cached, missing = self._cached_realtime_symbols(normalized)
             if not missing or self._realtime_backoff_active():
                 return cached.sort_values("ts_code") if not cached.empty else cached
-            try:
-                self._rt_k_rate_limiter.wait()
-                fetched = self.pro.rt_k(
-                    ts_code=",".join(missing),
-                    fields="ts_code,close,pre_close,open,high,low,vol,amount,num,trade_time,"
-                    "ask_price1,ask_volume1,bid_price1,bid_volume1",
-                )
-                fetched = self._prepare_realtime_frame(fetched)
-                self._cache_realtime_symbols(missing, fetched)
-            except Exception as exc:
-                if self._is_realtime_rate_limit_error(exc):
-                    self._mark_realtime_rate_limited(exc)
-                else:
-                    self.logger.warning("Tushare rt_k failed for %s: %s", missing, exc)
-                return cached.sort_values("ts_code") if not cached.empty else cached
+            self._fetch_explicit_realtime_batches(
+                missing,
+                etf=False,
+                fields=(
+                    "ts_code,close,pre_close,open,high,low,vol,amount,num,trade_time,"
+                    "ask_price1,ask_volume1,bid_price1,bid_volume1"
+                ),
+            )
         result, _missing = self._cached_realtime_symbols(normalized)
         return result.sort_values("ts_code") if not result.empty else result
 
@@ -1204,8 +1344,10 @@ class TushareService(QuoteProvider):
                     return cached
             if self._realtime_backoff_active():
                 return pd.DataFrame()
+            if not self._try_realtime_rate_limit(self._rt_k_rate_limiter, "rt_k_market"):
+                stale = self._cached_market_frame()
+                return stale if stale is not None else pd.DataFrame()
             try:
-                self._rt_k_rate_limiter.wait()
                 frame = self.pro.rt_k(
                     ts_code=",".join(self.A_SHARE_WILDCARDS),
                     fields="ts_code,close,pre_close,open,high,low,vol,amount,num,trade_time,"
@@ -1230,17 +1372,19 @@ class TushareService(QuoteProvider):
             return result.copy()
 
     def get_a_stock_realtime_etf_rt_k_frame(self, ts_codes) -> pd.DataFrame:
-        """ETF实时日线（rt_etf_k），覆盖 rt_k 查不到的沪市 ETF。
+        """ETF实时日线（rt_etf_k）。
 
-        沪市代码必须带 topic="HQ_FND_TICK"，深市代码不能带（带 topic 时深市被过滤），
-        因此沪/深分组两次调用后合并。休市/未开盘时同样返回上一交易日数据，
-        调用方必须用 trade_time 过滤。
+        优先用全市场通配快照（沪 `5*.SH` 带 topic="HQ_FND_TICK"、深 `15*.SZ` 不带 topic，
+        各 1 次请求 + 30s 缓存）批量合并所有 ETF 查询；快照拉取失败时再按代码分批兜底。
+        休市/未开盘时返回上一交易日数据，调用方需用 trade_time 过滤。
         """
         if isinstance(ts_codes, str):
             codes = [item for item in ts_codes.split(",") if item.strip()]
         else:
             codes = [item for item in (ts_codes or []) if item]
-        normalized = [self.normalize_symbol(str(code).strip()) for code in codes]
+        normalized = list(dict.fromkeys(
+            self.normalize_symbol(str(code).strip()) for code in codes
+        ))
         normalized = [code for code in normalized if self._is_a_share_etf_ts_code(code)]
         if not normalized:
             return pd.DataFrame()
@@ -1253,34 +1397,25 @@ class TushareService(QuoteProvider):
         )
         with self._rt_etf_k_fetch_lock:
             cached, missing = self._cached_realtime_symbols(normalized, etf=True)
-            if not missing or self._realtime_backoff_active(etf=True):
+            if not missing:
                 return cached.sort_values("ts_code") if not cached.empty else cached
-            sh_codes = [code for code in missing if code.endswith(".SH")]
-            sz_codes = [code for code in missing if code.endswith(".SZ")]
-            frames = []
-            try:
-                if sh_codes:
-                    self._rt_etf_k_rate_limiter.wait()
-                    frame = self.pro.rt_etf_k(
-                        ts_code=",".join(sh_codes), topic="HQ_FND_TICK", fields=fields,
-                    )
-                    if isinstance(frame, pd.DataFrame) and not frame.empty:
-                        frames.append(frame)
-                if sz_codes:
-                    self._rt_etf_k_rate_limiter.wait()
-                    frame = self.pro.rt_etf_k(ts_code=",".join(sz_codes), fields=fields)
-                    if isinstance(frame, pd.DataFrame) and not frame.empty:
-                        frames.append(frame)
-            except Exception as exc:
-                if self._is_realtime_rate_limit_error(exc):
-                    self._mark_realtime_rate_limited(exc, etf=True)
+            if self._realtime_backoff_active(etf=True):
+                return cached.sort_values("ts_code") if not cached.empty else cached
+            for side in ("SH", "SZ"):
+                side_missing = [code for code in missing if code.endswith(f".{side}")]
+                if not side_missing:
+                    continue
+                snapshot, authoritative = self._fetch_etf_market_side_snapshot(side, fields)
+                if authoritative and snapshot is not None:
+                    matched = snapshot[snapshot["ts_code"].isin(side_missing)]
+                    self._cache_realtime_symbols(side_missing, matched, etf=True)
                 else:
-                    self.logger.warning("Tushare rt_etf_k failed for %s: %s", missing, exc)
-                return cached.sort_values("ts_code") if not cached.empty else cached
-            fetched = self._prepare_realtime_frame(
-                pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-            )
-            self._cache_realtime_symbols(missing, fetched, etf=True)
+                    # 快照失败（限流/网络/空响应）：按代码分批兜底，已取到的批次保留。
+                    self._fetch_explicit_realtime_batches(
+                        side_missing, etf=True, fields=fields,
+                    )
+                if self._realtime_backoff_active(etf=True):
+                    break
         result, _missing = self._cached_realtime_symbols(normalized, etf=True)
         return result.sort_values("ts_code") if not result.empty else result
 

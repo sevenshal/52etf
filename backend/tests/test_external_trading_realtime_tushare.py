@@ -190,7 +190,7 @@ class QuoteMapTradeTimeFilterTest(TestCase):
 
 class UnifiedFilterTest(TestCase):
     """先取价（不过滤）→ 缺失才查下一个源 → 最后统一按 trade_time 过滤。
-    避免休市/未开盘时 tushare 昨日数据被过滤后又去 longport/hub 各查一遍。
+    避免休市/未开盘时 tushare 昨日数据被过滤后又去 longport 查一遍。
     """
 
     def _mock_tushare_service(self, rt_k_frame, etf_frame):
@@ -200,8 +200,7 @@ class UnifiedFilterTest(TestCase):
         return patch.object(TushareService, "get_instance", return_value=instance)
 
     @patch("src.core.services.external_trading_valuation._fetch_longport_quotes", side_effect=AssertionError("longport 不应被调用：tushare 已返回全部标的"))
-    @patch("src.core.services.external_trading_valuation._fetch_hub_quotes", side_effect=AssertionError("hub 不应被调用：tushare 已返回全部标的"))
-    def test_stale_prices_from_tushare_prevent_fallback_and_are_filtered(self, mock_hub, mock_longport):
+    def test_stale_prices_from_tushare_prevent_fallback_and_are_filtered(self, mock_longport):
         # 休市日：tushare 返回全部标的的昨日数据（有价）→ longport/hub 不兜底
         rt_k_frame = pd.DataFrame([
             {"ts_code": "600519.SH", "close": 1341.0, "trade_time": "2026-08-14 16:29:43"},
@@ -313,3 +312,32 @@ class PlanDeferWithoutReferencePriceTest(TestCase):
         self.assertEqual(1, len(plan["deferred"]))
         self.assertEqual("159941.SZ", plan["deferred"][0]["symbol"])
         self.assertEqual("no_reference_price", plan["deferred"][0]["reason"])
+
+
+class NoExternalClientQuoteFallbackTest(TestCase):
+    """估值/参考价不再向外部交易客户端（原 ptrade_client / 手机桥）兜底调用 get_quotes。"""
+
+    @patch("src.core.services.external_trading_valuation._fetch_longport_quotes")
+    @patch("src.core.services.external_trading_valuation._fetch_tushare_realtime_quotes")
+    def test_missing_prices_do_not_call_hub_and_error_shows_real_sources(self, mock_ts, mock_lp):
+        import inspect
+        from src.core.services import external_trading_valuation as valuation_module
+        from src.core.services.external_trading_valuation import ExternalTradingValuationError
+
+        mock_ts.return_value = {}
+        mock_lp.return_value = {}
+
+        # 模块层面彻底解除对外部交易 Hub / get_quotes 的依赖
+        self.assertFalse(hasattr(valuation_module, "external_trading_hub"))
+        self.assertFalse(hasattr(valuation_module, "_fetch_hub_quotes"))
+        self.assertNotIn("get_quotes(", inspect.getsource(valuation_module))
+
+        with self.assertRaises(ExternalTradingValuationError) as ctx:
+            asyncio.run(get_realtime_price_details(
+                2, ["513500.SH"], raise_on_missing=True,
+            ))
+
+        msg = str(ctx.exception)
+        self.assertIn("tushare:", msg)
+        self.assertIn("longport:", msg)
+        self.assertNotIn("hub:", msg)
